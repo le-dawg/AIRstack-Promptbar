@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { getConfig } from "@/lib/config";
 import { initializePlugins, getAuthPlugin } from "@/lib/plugins";
 import { syncAdminRoleFromLegacyEnv } from "@/lib/admin";
+import { resolveExistingGithubUserAccess } from "@/lib/auth/github-access";
 import type { Adapter, AdapterUser } from "next-auth/adapters";
 
 // Initialize plugins before use
@@ -52,13 +53,58 @@ function CustomPrismaAdapter(): Adapter {
         username = await generateUsername(data.email, data.name);
       } else {
         username = username.toLowerCase();
-        
+
+        const existingUser = await db.user.findFirst({
+          where: {
+            OR: [
+              ...(data.email
+                ? [
+                    {
+                      email: {
+                        equals: data.email,
+                        mode: "insensitive" as const,
+                      },
+                    },
+                  ]
+                : []),
+              ...(githubUsername
+                ? [
+                    {
+                      githubUsername: {
+                        equals: githubUsername,
+                        mode: "insensitive" as const,
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          },
+        });
+
+        if (existingUser) {
+          const claimedUser = await db.user.update({
+            where: { id: existingUser.id },
+            data: {
+              name: data.name,
+              email: data.email,
+              avatar: data.image,
+              emailVerified: data.emailVerified,
+              githubUsername: githubUsername || existingUser.githubUsername || undefined,
+            },
+          });
+
+          return {
+            ...claimedUser,
+            image: claimedUser.avatar,
+          } as AdapterUser;
+        }
+
         // Check if there's an unclaimed account with this username
         const unclaimedEmail = `${username}@unclaimed.prompts.chat`;
         const unclaimedUser = await db.user.findUnique({
           where: { email: unclaimedEmail },
         });
-        
+
         if (unclaimedUser) {
           // Claim this account - update with real user info
           const claimedUser = await db.user.update({
@@ -71,13 +117,13 @@ function CustomPrismaAdapter(): Adapter {
               githubUsername: githubUsername || undefined, // Store immutable GitHub username
             },
           });
-          
+
           return {
             ...claimedUser,
             image: claimedUser.avatar,
           } as AdapterUser;
         }
-        
+
         // Ensure GitHub username is unique, append number if taken
         const baseUsername = username;
         let finalUsername = baseUsername;
@@ -122,66 +168,6 @@ function getConfiguredProviders(config: Awaited<ReturnType<typeof getConfig>>): 
   return ["credentials"];
 }
 
-const REQUIRED_ORG = process.env.S8_REQUIRED_ORG || "solution8-com";
-const ENFORCE_GITHUB_ORG = process.env.S8_ENFORCE_GITHUB_ORG !== "false";
-
-async function getGithubOrgMembership(accessToken?: string | null): Promise<"member" | "not_member" | "error"> {
-  if (!accessToken) {
-    return "error";
-  }
-
-  try {
-    const res = await fetch(`https://api.github.com/user/memberships/orgs/${REQUIRED_ORG}`, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/vnd.github+json",
-      },
-    });
-
-    if (res.status === 404) {
-      console.log(`[AUTH] SIGNIN_DENIED`, JSON.stringify({
-        reason: "NOT_ORG_MEMBER",
-        org: REQUIRED_ORG,
-      }));
-      return "not_member";
-    }
-
-    if (!res.ok) {
-      const bodyText = await res.text();
-      console.error(`[AUTH] SIGNIN_ORG_CHECK_ERROR`, JSON.stringify({
-        reason: "UNEXPECTED_GITHUB_STATUS",
-        org: REQUIRED_ORG,
-        githubStatus: res.status,
-        githubStatusText: res.statusText,
-        githubBody: bodyText.slice(0, 200),
-      }));
-      return "error";
-    }
-
-    const membership = await res.json() as { state?: string };
-    const state = membership.state ?? "unknown";
-
-    if (state === "active" || state === "pending") {
-      console.log(`[AUTH] SIGNIN_ORG_OK`, JSON.stringify({ org: REQUIRED_ORG, state }));
-      return "member";
-    }
-
-    console.log(`[AUTH] SIGNIN_DENIED`, JSON.stringify({
-      reason: "INVALID_MEMBERSHIP_STATE",
-      org: REQUIRED_ORG,
-      state,
-    }));
-    return "not_member";
-  } catch (error) {
-    console.error(`[AUTH] SIGNIN_ORG_CHECK_ERROR`, JSON.stringify({
-      reason: "GITHUB_API_EXCEPTION",
-      org: REQUIRED_ORG,
-      error: String(error),
-    }));
-    return "error";
-  }
-}
-
 // Build auth config dynamically based on prompts.config.ts
 async function buildAuthConfig() {
   // One-shot migration: ensure S8_ADMINS users have role=ADMIN in DB
@@ -222,37 +208,47 @@ async function buildAuthConfig() {
       error: "/unauthorized",
     },
     callbacks: {
-      async signIn({ account, profile }): Promise<boolean> {
+      async signIn({ account, profile, user }): Promise<boolean | string> {
         if (account?.provider !== "github") {
           return true;
         }
 
-        const githubUsername = (profile as { login?: string })?.login;
-        const accessToken = account.access_token as string | undefined;
+        const githubUsername = (profile as { login?: string | null })?.login ?? null;
+        const decision = await resolveExistingGithubUserAccess({
+          providerAccountId: account.providerAccountId,
+          githubUsername,
+          email: user.email,
+        });
 
-        if (!ENFORCE_GITHUB_ORG) {
-          console.log(`[AUTH] SIGNIN_ORG_SKIPPED`, JSON.stringify({ reason: "ENFORCE_GITHUB_ORG=false", username: githubUsername }));
-          return true;
+        if (!decision.allowed) {
+          console.log(
+            `[AUTH] SIGNIN_DENIED`,
+            JSON.stringify({
+              reason: "UNKNOWN_GITHUB_USER",
+              username: githubUsername,
+              email: user.email ?? null,
+            })
+          );
+          return "/unauthorized";
         }
 
-        const membership = await getGithubOrgMembership(accessToken);
-
-        if (membership === "member") {
-          return true;
+        if (decision.needsLinkingWarning) {
+          console.warn(
+            `[AUTH] GITHUB_SIGNIN_EMAIL_FALLBACK`,
+            JSON.stringify({
+              userId: decision.userId,
+              username: githubUsername,
+              email: user.email ?? null,
+              warning:
+                "Existing app user allowed without linked githubUsername/account. Backfill recommended.",
+            })
+          );
         }
 
-        console.log(`[AUTH] SIGNIN_DENIED`, JSON.stringify({
-          reason: membership === "not_member" ? "NOT_ORG_MEMBER" : "ORG_CHECK_ERROR",
-          org: REQUIRED_ORG,
-          username: githubUsername,
-        }));
-        return "/unauthorized";
+        return true;
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      async jwt({ token, user, account, trigger }: { token: any; user?: any; account?: any; trigger?: string }) {
-        const isVerifiedGithubOrgMember =
-          account?.provider === "github" && ENFORCE_GITHUB_ORG ? true : Boolean(token.orgMember);
-
+      async jwt({ token, user, trigger }: { token: any; user?: any; trigger?: string }) {
         // On sign in, look up the actual database user by email to ensure correct ID
         if (user && user.email) {
           const dbUser = await db.user.findUnique({
@@ -267,8 +263,6 @@ async function buildAuthConfig() {
             token.locale = dbUser.locale;
             token.name = dbUser.name;
             token.picture = dbUser.avatar;
-            token.orgMember = isVerifiedGithubOrgMember;
-            token.org = REQUIRED_ORG;
           }
         }
 
@@ -299,8 +293,6 @@ async function buildAuthConfig() {
             token.picture = dbUser.avatar;
           }
 
-          token.orgMember = Boolean(token.orgMember);
-          token.org = REQUIRED_ORG;
         }
 
         return token;
@@ -318,8 +310,6 @@ async function buildAuthConfig() {
           session.user.locale = token.locale as string;
           session.user.name = token.name ?? null;
           session.user.image = token.picture ?? null;
-          session.user.orgMember = Boolean(token.orgMember);
-          session.user.org = token.org as string;
         }
         return session;
       },
@@ -343,8 +333,6 @@ declare module "next-auth" {
       role: string;
       username: string;
       locale: string;
-      orgMember: boolean;
-      org: string;
     };
   }
 }
@@ -357,7 +345,5 @@ declare module "@auth/core/jwt" {
     locale: string;
     name?: string | null;
     picture?: string | null;
-    orgMember?: boolean;
-    org?: string;
   }
 }

@@ -5,8 +5,6 @@ import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
 const PUBLIC_PATHS = ["/login", "/register", "/api/auth", "/api/mcp", "/unauthorized", "/monitoring"];
-const REQUIRED_ORG = process.env.S8_REQUIRED_ORG || "solution8-com";
-const ENFORCE_GITHUB_ORG = process.env.S8_ENFORCE_GITHUB_ORG !== "false";
 
 // Rate limiter for API mutations
 const ratelimit =
@@ -94,18 +92,6 @@ export async function middleware(request: NextRequest) {
     const loginUrl = new URL("/login", request.url);
     loginUrl.searchParams.set("callbackUrl", `${pathname}${request.nextUrl.search}`);
     return NextResponse.redirect(loginUrl, { status: 302 });
-  }
-
-  if (ENFORCE_GITHUB_ORG && token.orgMember !== true) {
-    if (wantsJson(request)) {
-      return NextResponse.json(
-        { error: "unauthorized", reason: "WRONG_ORG", requiredOrg: REQUIRED_ORG },
-        { status: 403 }
-      );
-    }
-
-    const unauthorizedUrl = new URL("/unauthorized", request.url);
-    return NextResponse.redirect(unauthorizedUrl, { status: 302 });
   }
 
   if (pathname.startsWith("/prompts/") && (pathname.endsWith(".prompt.md") || pathname.endsWith(".prompt.yml"))) {

@@ -10,11 +10,12 @@ This repository enforces strict authentication and authorization. Do not weaken 
 
 1. **AUTHENTICATED-ONLY APP:** Treat all application routes as protected by default. Do not introduce public app pages unless explicitly approved by the product owner.
 2. **GITHUB-ONLY AUTH:** Keep `providers: ["github"]` in `prompts.config.ts` unless explicitly instructed otherwise.
-3. **ORG-ONLY ACCESS:** Keep GitHub org enforcement enabled. Authentication must only succeed for users who are members of `S8_REQUIRED_ORG`.
-4. **DO NOT** remove `secret: process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET` from `src/lib/auth/index.ts`.
-5. **DO NOT** replace the current `trustHost` logic in `src/lib/auth/index.ts` without evidence-based verification against Vercel behavior.
-6. **EDGE SIZE GUARDRAIL:** Middleware must remain edge-light. Do not import heavy server auth modules (`@/lib/auth`, Prisma adapter, plugin registries) into middleware. If needed, use `next-auth/jwt` token checks in middleware with default Auth.js behavior (no custom `salt`).
-7. **DO NOT** add `NEXTAUTH_JWT_SECRET` back to active secret resolution. Keep auth secret handling consistent across auth config and middleware.
+3. **EXISTING-USER-ONLY GITHUB ACCESS:** GitHub authentication must only succeed for users who already exist in app data. Valid matches are a linked GitHub `Account`, matching `User.githubUsername`, or the intentionally-allowed existing-user email fallback. Unknown GitHub users must be denied.
+4. **CLEAR FALLBACK WARNING:** Keep the email-fallback path clearly documented in code and handoff notes. Existing users without linked GitHub data are still allowed in by email match until backfilled.
+5. **DO NOT** remove `secret: process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET` from `src/lib/auth/index.ts`.
+6. **DO NOT** replace the current `trustHost` logic in `src/lib/auth/index.ts` without evidence-based verification against Vercel behavior.
+7. **EDGE SIZE GUARDRAIL:** Middleware must remain edge-light. Do not import heavy server auth modules (`@/lib/auth`, Prisma adapter, plugin registries) into middleware. If needed, use `next-auth/jwt` token checks in middleware with default Auth.js behavior (no custom `salt`).
+8. **DO NOT** add `NEXTAUTH_JWT_SECRET` back to active secret resolution. Keep auth secret handling consistent across auth config and middleware.
 
 ## Project Overview
 

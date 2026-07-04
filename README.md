@@ -123,14 +123,13 @@ This deployment is intentionally locked down:
 
 - `Authenticated-only` app access (all app routes require a valid session)
 - `GitHub-only` authentication provider
-- `Org-only` login: only users in the required GitHub org may authenticate
+- `Existing-app-user-only` GitHub login: the GitHub sign-in must match an existing app user
+- `Email fallback remains allowed for existing users`: if an existing app user has not been backfilled with a linked GitHub `Account` row or `githubUsername`, a matching email may still sign in and should be backfilled
 
 Required auth environment variables for this policy:
 
 ```bash
 AUTH_SECRET=...
-S8_ENFORCE_GITHUB_ORG=true
-S8_REQUIRED_ORG=solution8-com
 ```
 
 Optional legacy compatibility:
